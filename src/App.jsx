@@ -371,7 +371,7 @@ function HomeTab({data, setTab, userName}) {
 function BenchTab({data, persist, userName, roomKey, past}) {
   const cfg = ROOM_CONFIGS[roomKey];
   const resKey = cfg.reservationKey;
-  const isLabLocked = roomKey === "lab" && !past;
+  const isLabLocked = false;
   const futureDates = weeksAvailable();
   const historyDates = pastDates();
   const [selDate, setSelDate] = useState(past ? historyDates[0] : todayStr());
@@ -392,21 +392,6 @@ function BenchTab({data, persist, userName, roomKey, past}) {
   function confirmRes(bench,startH,startM,endH,endM,name,partner,memo){
     if(past)return;
     const nd=JSON.parse(JSON.stringify(data));
-
-    // ダブルブッキングチェック：同じ名前が1F・4F合わせて既に予約していないか
-    for(const rk of Object.values(ROOM_CONFIGS)){
-      const rdata=nd[rk.reservationKey]||{};
-      for(const dateSlots of Object.values(rdata)){
-        for(const benchSlots of Object.values(dateSlots)){
-          for(const slot of Object.values(benchSlots)){
-            if(slot.name===name){
-              alert(`「${name}」はすでに予約が入っています。\n1人1予約までです。`);
-              return;
-            }
-          }
-        }
-      }
-    }
 
     if(!nd[resKey]) nd[resKey]={};
     nd[resKey][selDate]=nd[resKey][selDate]||{};
