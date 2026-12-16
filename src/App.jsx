@@ -1,6 +1,6 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { initializeApp } from "firebase/app";
-import { getFirestore, doc, getDoc, setDoc } from "firebase/firestore";
+import { getFirestore, doc, onSnapshot, runTransaction } from "firebase/firestore";
 
 const firebaseConfig = {
   apiKey: "AIzaSyCyjy76kTF-A7ShW-W7DKV1H2Cj0O0Sh-E",
@@ -15,15 +15,18 @@ const firebaseApp = initializeApp(firebaseConfig);
 const db = getFirestore(firebaseApp);
 const DOC_REF = doc(db, "lab", "data");
 
-async function loadData() {
-  try {
-    const snap = await getDoc(DOC_REF);
-    if (snap.exists()) return snap.data();
-    return null;
-  } catch(e) { console.error(e); return null; }
-}
-async function saveData(data) {
-  try { await setDoc(DOC_REF, data); } catch(e) { console.error(e); }
+// 保存のたびに「最新のデータ」を読み直してから変更を加える。
+// 古い画面からの保存で他の人の予約を上書きして消す事故を防ぐ。
+// fn は最新データ(nd)を直接書き換える関数。エラーメッセージ(文字列)を返すと保存を中止する。
+async function mutateData(fn) {
+  return await runTransaction(db, async (tx) => {
+    const snap = await tx.get(DOC_REF);
+    const nd = snap.exists() ? JSON.parse(JSON.stringify(snap.data())) : makeDefault();
+    const err = fn(nd);
+    if (err) return { error: err };
+    tx.set(DOC_REF, nd);
+    return { nd };
+  });
 }
 
 function todayStr() {
@@ -100,45 +103,39 @@ export default function App() {
   const [userName, setUserName] = useState("");
   const [nameSet, setNameSet]   = useState(false);
   const [showMemberModal, setShowMemberModal] = useState(false);
-  const lastFetch = useRef(0);
-
-  const persist = useCallback((nd) => {
-    setData(nd); saveData(nd);
-    try { localStorage.setItem("lab_data_backup", JSON.stringify(nd)); } catch{}
+  const mutate = useCallback(async (fn) => {
+    try {
+      const r = await mutateData(fn);
+      if (r.error) { alert(r.error); return; }
+      setData(r.nd);
+      try { localStorage.setItem("lab_data_backup", JSON.stringify(r.nd)); } catch{}
+    } catch(e) {
+      console.error(e);
+      alert("保存に失敗しました。通信状況を確認して、もう一度お試しください。\n（今の操作は保存されていません）");
+    }
   }, []);
 
-  const fetchData = useCallback(async (force=false) => {
-    const now = Date.now();
-    if (!force && now - lastFetch.current < 28000) return;
-    lastFetch.current = now;
-    const d = await loadData();
-    if (d) setData(d);
-  }, []);
-
+  // Firestoreの変更をリアルタイムで受け取る（他の人の予約もすぐ反映される）
   useEffect(() => {
-    loadData().then(d => {
-      if (d && Object.keys(d).length > 0) {
+    const unsub = onSnapshot(DOC_REF, (snap) => {
+      if (snap.exists()) {
+        const d = snap.data();
         setData(d);
+        try { localStorage.setItem("lab_data_backup", JSON.stringify(d)); } catch{}
       } else {
-        const existing = localStorage.getItem("lab_data_backup");
-        if (existing) {
-          try { setData(JSON.parse(existing)); } catch { setData(makeDefault()); }
-        } else {
-          setData(makeDefault());
-        }
+        setData(prev => prev || makeDefault());
       }
       setLoading(false);
+    }, (err) => {
+      console.error(err);
+      alert("データの読み込みに失敗しました。通信状況を確認して、ページを再読み込みしてください。");
+      let backup = null;
+      try { backup = JSON.parse(localStorage.getItem("lab_data_backup")); } catch{}
+      setData(prev => prev || backup || makeDefault());
+      setLoading(false);
     });
+    return () => unsub();
   }, []);
-  useEffect(() => {
-    const id = setInterval(() => fetchData(), 30000);
-    return () => clearInterval(id);
-  }, [fetchData]);
-  useEffect(() => {
-    const h = () => { if (document.visibilityState==="visible") fetchData(true); };
-    document.addEventListener("visibilitychange", h);
-    return () => document.removeEventListener("visibilitychange", h);
-  }, [fetchData]);
 
   if (loading) return (
     <div style={S.center}>
@@ -177,11 +174,11 @@ export default function App() {
       </nav>
       <main style={S.main}>
         {tab==="home"    && <HomeTab    data={data} setTab={setTab} userName={userName}/>}
-        {tab==="bcr"     && <BenchTab   data={data} persist={persist} userName={userName} roomKey="bcr" past={false}/>}
-        {tab==="lab"     && <BenchTab   data={data} persist={persist} userName={userName} roomKey="lab" past={false}/>}
-        {tab==="history" && <HistoryTab data={data} persist={persist} userName={userName}/>}
+        {tab==="bcr"     && <BenchTab   data={data} mutate={mutate} userName={userName} roomKey="bcr" past={false}/>}
+        {tab==="lab"     && <BenchTab   data={data} mutate={mutate} userName={userName} roomKey="lab" past={false}/>}
+        {tab==="history" && <HistoryTab data={data} mutate={mutate} userName={userName}/>}
       </main>
-      {showMemberModal && <MemberModal data={data} persist={persist} onClose={()=>setShowMemberModal(false)}/>}
+      {showMemberModal && <MemberModal data={data} mutate={mutate} onClose={()=>setShowMemberModal(false)}/>}
     </div>
   );
 }
@@ -221,23 +218,24 @@ function NameEntry({members, onSet}) {
 }
 
 // ── MemberModal ────────────────────────────────────────────
-function MemberModal({data, persist, onClose}) {
+function MemberModal({data, mutate, onClose}) {
   const [mode, setMode] = useState("list");
   const [newName, setNewName] = useState("");
   const [editMode, setEditMode] = useState(false);
 
   function addMember() {
-    if (!newName.trim()) return;
-    if ((data.members||[]).includes(newName.trim())) { alert("すでに登録されている苗字です"); return; }
-    const nd = JSON.parse(JSON.stringify(data));
-    nd.members = [...(nd.members||[]), newName.trim()];
-    persist(nd); setNewName(""); setMode("list");
+    const n = newName.trim();
+    if (!n) return;
+    mutate(nd => {
+      nd.members = nd.members || [];
+      if (nd.members.includes(n)) return "すでに登録されている苗字です";
+      nd.members = [...nd.members, n];
+    });
+    setNewName(""); setMode("list");
   }
   function removeMember(name) {
     if (!window.confirm(`「${name}」を削除しますか？`)) return;
-    const nd = JSON.parse(JSON.stringify(data));
-    nd.members = nd.members.filter(m=>m!==name);
-    persist(nd);
+    mutate(nd => { nd.members = (nd.members||[]).filter(m=>m!==name); });
   }
 
   return (
@@ -368,7 +366,7 @@ function HomeTab({data, setTab, userName}) {
 }
 
 // ── BenchTab ───────────────────────────────────────────────
-function BenchTab({data, persist, userName, roomKey, past}) {
+function BenchTab({data, mutate, userName, roomKey, past}) {
   const cfg = ROOM_CONFIGS[roomKey];
   const resKey = cfg.reservationKey;
   const isLabLocked = false;
@@ -391,35 +389,38 @@ function BenchTab({data, persist, userName, roomKey, past}) {
 
   function confirmRes(bench,startH,startM,endH,endM,name,partner,memo){
     if(past)return;
-    const nd=JSON.parse(JSON.stringify(data));
-
-    if(!nd[resKey]) nd[resKey]={};
-    nd[resKey][selDate]=nd[resKey][selDate]||{};
-    nd[resKey][selDate][bench]=nd[resKey][selDate][bench]||{};
-    let h=startH, m=startM;
-    while(h*60+m < endH*60+endM) {
-      if(nd[resKey][selDate][bench][`${h}:${m}`]) {
-        alert(`${tLabel(h,m)} はすでに予約が入っています`); return;
+    const date=selDate;
+    mutate(nd=>{
+      if(!nd[resKey]) nd[resKey]={};
+      nd[resKey][date]=nd[resKey][date]||{};
+      nd[resKey][date][bench]=nd[resKey][date][bench]||{};
+      let h=startH, m=startM;
+      while(h*60+m < endH*60+endM) {
+        if(nd[resKey][date][bench][`${h}:${m}`]) {
+          return `${tLabel(h,m)} はすでに予約が入っています`;
+        }
+        m+=10; if(m>=60){m=0;h++;}
       }
-      m+=10; if(m>=60){m=0;h++;}
-    }
-    h=startH; m=startM;
-    while(h*60+m < endH*60+endM) {
-      nd[resKey][selDate][bench][`${h}:${m}`]={name,partner,memo,startH,startM,endH,endM};
-      m+=10; if(m>=60){m=0;h++;}
-    }
-    persist(nd); setModal(null);
+      h=startH; m=startM;
+      while(h*60+m < endH*60+endM) {
+        nd[resKey][date][bench][`${h}:${m}`]={name,partner,memo,startH,startM,endH,endM};
+        m+=10; if(m>=60){m=0;h++;}
+      }
+    });
+    setModal(null);
   }
 
   function cancelRes(bench,startH,startM,endH,endM){
     if(past)return;
-    const nd=JSON.parse(JSON.stringify(data));
-    let h=startH, m=startM;
-    while(h*60+m < endH*60+endM) {
-      if(nd[resKey]?.[selDate]?.[bench]) delete nd[resKey][selDate][bench][`${h}:${m}`];
-      m+=10; if(m>=60){m=0;h++;}
-    }
-    persist(nd); setModal(null);
+    const date=selDate;
+    mutate(nd=>{
+      let h=startH, m=startM;
+      while(h*60+m < endH*60+endM) {
+        if(nd[resKey]?.[date]?.[bench]) delete nd[resKey][date][bench][`${h}:${m}`];
+        m+=10; if(m>=60){m=0;h++;}
+      }
+    });
+    setModal(null);
   }
 
   return (
@@ -605,7 +606,7 @@ function ReserveModal({modal,userName,members,selDate,cfg,onConfirm,onCancel,onC
 }
 
 // ── HistoryTab ─────────────────────────────────────────────
-function HistoryTab({data, persist, userName}) {
+function HistoryTab({data, mutate, userName}) {
   const [roomKey, setRoomKey] = useState("bcr");
   const cfg = ROOM_CONFIGS[roomKey];
 
@@ -621,7 +622,7 @@ function HistoryTab({data, persist, userName}) {
           </button>
         ))}
       </div>
-      <BenchTab data={data} persist={persist} userName={userName} roomKey={roomKey} past={true}/>
+      <BenchTab data={data} mutate={mutate} userName={userName} roomKey={roomKey} past={true}/>
     </div>
   );
 }
