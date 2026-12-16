@@ -18,10 +18,26 @@ const DOC_REF = doc(db, "lab", "data");
 // 保存のたびに「最新のデータ」を読み直してから変更を加える。
 // 古い画面からの保存で他の人の予約を上書きして消す事故を防ぐ。
 // fn は最新データ(nd)を直接書き換える関数。エラーメッセージ(文字列)を返すと保存を中止する。
+// 古い予約を整理する。Firestoreは1つの書類に付けられる索引の数に上限(4万)があり、
+// 予約をためすぎると保存できなくなるため。履歴は30日分しか表示しないので、45日より前は消す。
+function pruneOld(nd, keepDays = 45) {
+  const limit = new Date();
+  limit.setDate(limit.getDate() - keepDays);
+  const cutoff = `${limit.getFullYear()}-${pad(limit.getMonth()+1)}-${pad(limit.getDate())}`;
+  for (const rk of Object.values(ROOM_CONFIGS)) {
+    const r = nd[rk.reservationKey];
+    if (!r) continue;
+    for (const d of Object.keys(r)) {
+      if (d < cutoff) delete r[d];
+    }
+  }
+}
+
 async function mutateData(fn) {
   return await runTransaction(db, async (tx) => {
     const snap = await tx.get(DOC_REF);
     const nd = snap.exists() ? JSON.parse(JSON.stringify(snap.data())) : makeDefault();
+    pruneOld(nd);
     const err = fn(nd);
     if (err) return { error: err };
     tx.set(DOC_REF, nd);
