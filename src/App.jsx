@@ -111,7 +111,7 @@ export default function App() {
       try { localStorage.setItem("lab_data_backup", JSON.stringify(r.nd)); } catch{}
     } catch(e) {
       console.error(e);
-      alert("保存に失敗しました。通信状況を確認して、もう一度お試しください。\n（今の操作は保存されていません）");
+      alert("保存に失敗しました。\n（今の操作は保存されていません）\n\nエラー: " + (e && e.code ? e.code : "") + "\n" + (e && e.message ? e.message : String(e)));
     }
   }, []);
 
@@ -128,7 +128,7 @@ export default function App() {
       setLoading(false);
     }, (err) => {
       console.error(err);
-      alert("データの読み込みに失敗しました。通信状況を確認して、ページを再読み込みしてください。");
+      alert("データの読み込みに失敗しました。\n\nエラー: " + (err && err.code ? err.code : "") + "\n" + (err && err.message ? err.message : String(err)));
       let backup = null;
       try { backup = JSON.parse(localStorage.getItem("lab_data_backup")); } catch{}
       setData(prev => prev || backup || makeDefault());
